@@ -15,3 +15,6 @@ fn main() {
     eprintln!("Windows only. Use ./build-win.sh to cross-compile.");
     std::process::exit(1);
 }
+
+#[cfg(all(windows, not(test)))]
+mod circle;

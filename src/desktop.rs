@@ -230,6 +230,14 @@ impl Clipboard {
     }
 }
 
+pub(super) fn identity() -> Result<(String, String, [u8; 32], [u8; 16], Option<[u8; 32]>)> {
+    let path = std::env::current_exe()?
+        .parent()
+        .unwrap()
+        .join("sy-data/credentials.bin");
+    let a: Account = toml::from_str(&String::from_utf8(protect(std::fs::read(path)?, false)?)?)?;
+    Ok((a.server, a.user, a.pin, a.device, Some(a.token)))
+}
 pub fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let dir = std::env::current_exe()?.parent().unwrap().join("sy-data");
@@ -238,6 +246,49 @@ pub fn run() -> Result<()> {
         .enable_all()
         .build()?;
     match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "circle" => return rt.block_on(crate::circle::manage(rest)),
+        [cmd, server, user, pin] if cmd == "register" => {
+            crate::circle::check_console()?;
+            ensure!(!path.exists(), "Already paired");
+            std::fs::create_dir_all(dir)?;
+            let user = sy_proto::validate_username(user).map_err(anyhow::Error::msg)?;
+            let mut fp = [0; 32];
+            hex::decode_to_slice(pin.replace(':', ""), &mut fp)?;
+            let device = sy_proto::random_bytes()?;
+            let (token, key, uri) = rt.block_on(async {
+                let (mut ws, _) = net::connect(server, fp).await?;
+                net::hello(&mut ws, device).await?;
+                net::send(
+                    &mut ws,
+                    &Frame::Register {
+                        username: user.clone(),
+                        device_name: "Windows".into(),
+                    },
+                )
+                .await?;
+                match net::recv(&mut ws).await? {
+                    Frame::RegisterOk {
+                        device_token,
+                        enc_key,
+                        otpauth_uri,
+                        ..
+                    } => Ok((device_token, enc_key, otpauth_uri)),
+                    Frame::AuthFail { reason } => bail!("{reason}"),
+                    _ => bail!("unexpected register reply"),
+                }
+            })?;
+            let account = Account {
+                server: server.clone(),
+                user,
+                pin: fp,
+                device,
+                token,
+                key,
+            };
+            let bytes = protect(toml::to_string(&account)?.into_bytes(), true)?;
+            std::fs::File::create_new(path)?.write_all(&bytes)?;
+            return crate::circle::show_qr(&uri);
+        }
         [cmd] if cmd == "--self-test" => {
             let sample = sy_proto::random_bytes::<32>()?;
             let blob = protect(sample.to_vec(), true)?;
@@ -264,7 +315,9 @@ pub fn run() -> Result<()> {
         }
         [cmd] if cmd == "--background" => (),
         _ => {
-            println!("sy.exe join HOST:PORT USER SHA256\nsy.exe --background");
+            println!(
+                "sy.exe register HOST:PORT USER SHA256\nsy.exe circle status|delete|cancel [HOST:PORT USER SHA256]\nsy.exe join HOST:PORT USER SHA256\nsy.exe --background"
+            );
             return Ok(());
         }
     }

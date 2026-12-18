@@ -38,3 +38,7 @@ cargo test --locked
 在 build 26100.2605 的交互桌面运行 x64 Release。使用临时同步圈、测试凭据及 Linux 测试端，未测试正式账户加入。修复读取剪贴板与 OLE 写入冲突后，10 次中文、emoji 和换行文本双向往返通过，无回传循环。连续写入 40 次约 500 KB 文本无写入错误，之后小文本往返通过。大文本未逐条核验到达。
 
 临时中继重启后自动重连。连续 306 秒每分钟采样一次，6 次均有已建立连接，私有工作集 3.01–3.04 MiB，末次总工作集 12.61 MiB，私有提交量 4.54 MiB。结果只代表该机器的文本原型。向隐藏窗口发送 WM_CLOSE 后进程退出，测试目录可删除。
+
+## 圈子管理
+
+Windows Terminal 中执行 `.\sy.exe register HOST:PORT USER SHA256` 新建圈子，Aegis 扫码保存后按回车关闭。已有配对时使用 `.\sy.exe circle status` 查询、`.\sy.exe circle delete` 申请 15 分钟后注销、`.\sy.exe circle cancel` 撤销。未配对时在命令后追加 HOST:PORT USER SHA256，按提示输入 Aegis 码。注销不会删除本机数据。

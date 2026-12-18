@@ -3,6 +3,7 @@ name = "sy-windows"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
+qrcodegen = "1.8"
 
 anyhow = "1.0.105"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
@@ -28,6 +29,7 @@ path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
 rpassword = "7.5.5"
+crossterm = "0.29"
 toml = "1.2.3"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
