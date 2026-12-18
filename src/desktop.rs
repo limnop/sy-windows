@@ -337,7 +337,17 @@ pub fn run() -> Result<()> {
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             match msg.message {
                 STATUS => connected = msg.wParam == 1 && !*stop.borrow(),
+                WM_CLOSE => break,
                 WM_CLIPBOARDUPDATE if !*stop.borrow() => {
+                    // Let OLE producers finish flushing delayed formats before opening.
+                    SetTimer(hwnd, 1, 60, None);
+                }
+                WM_TIMER if msg.wParam == 1 => {
+                    KillTimer(hwnd, 1);
+                    if *stop.borrow() {
+                        continue;
+                    }
+
                     if let Some(clip) = open(hwnd) {
                         let seq = GetClipboardSequenceNumber();
                         if seq != own {

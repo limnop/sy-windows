@@ -199,7 +199,8 @@ pub async fn join_circle(
 async fn relay() -> Result<()> {
     use crate::transfer::{self, Event, Receiver};
     use sy_proto::totp;
-    let addr = "127.0.0.1:38912";
+    let port = std::env::var("TEST_PORT")?.parse::<u16>()?;
+    let addr = &format!("127.0.0.1:{port}");
     let mut fp = [0; 32];
     hex::decode_to_slice(std::env::var("TEST_FP")?, &mut fp)?;
     assert!(connect(addr, [0; 32]).await.is_err());
