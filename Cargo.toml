@@ -2,6 +2,7 @@
 name = "sy-windows"
 version = "0.1.0"
 edition = "2024"
+license = "AGPL-3.0-only"
 default-run = "sy"
 [dependencies]
 qrcodegen = "1.8"
