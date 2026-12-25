@@ -26,7 +26,7 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
-pub(crate) const PRIMARY_SERVER: &str = "syclip.limnop.com:7788";
+pub(crate) const PRIMARY_SERVER: &str = "sy.limnop.com:7788";
 pub(crate) const PRIMARY_SERVER_SHA256: &str =
     "b25d49602fc05b70cb2a4e2d2de8f2ca24b578edc00937490e1c1a220cddbf18";
 
