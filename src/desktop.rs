@@ -18,8 +18,12 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
+pub(crate) const PRIMARY_SERVER: &str = "syclip.limnop.com:7788";
+pub(crate) const PRIMARY_SERVER_SHA256: &str =
+    "b25d49602fc05b70cb2a4e2d2de8f2ca24b578edc00937490e1c1a220cddbf18";
+
 #[derive(Serialize, Deserialize)]
-struct Account {
+pub(crate) struct Account {
     server: String,
     pin: [u8; 32],
     user: String,
@@ -63,16 +67,15 @@ fn protect(mut bytes: Vec<u8>, encrypt: bool) -> Result<Vec<u8>> {
     }
 }
 
-async fn join(server: String, user: String, pin: String) -> Result<Account> {
+pub(crate) async fn join(server: String, user: String, pin: String, code: String) -> Result<Account> {
     let user = sy_proto::validate_username(&user).map_err(anyhow::Error::msg)?;
     let mut fp = [0; 32];
     hex::decode_to_slice(pin.replace(':', ""), &mut fp)?;
     let device = sy_proto::random_bytes()?;
-    let code = rpassword::prompt_password("TOTP: ")?;
-    ensure!(code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()));
+    ensure!(code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()), "请输入六位 Aegis 验证码");
     let (mut ws, _) = net::connect(&server, fp).await?;
     net::hello(&mut ws, device).await?;
-    let (token, key) = net::join_circle(&mut ws, &user, &code, "Windows").await?;
+    let (token, key) = net::join_circle(&mut ws, &user, &code, transfer::DEFAULT_USERNAME).await?;
     Ok(Account {
         server,
         user,
@@ -83,12 +86,43 @@ async fn join(server: String, user: String, pin: String) -> Result<Account> {
     })
 }
 
+pub(crate) async fn register(server: String, user: String, pin: String) -> Result<(Account, String)> {
+    let user = sy_proto::validate_username(&user).map_err(anyhow::Error::msg)?;
+    let mut fp = [0; 32];
+    hex::decode_to_slice(pin.replace(':', ""), &mut fp)?;
+    let device = sy_proto::random_bytes()?;
+    let (mut ws, _) = net::connect(&server, fp).await?;
+    net::hello(&mut ws, device).await?;
+    net::send(
+        &mut ws,
+        &Frame::Register {
+            username: user.clone(),
+            device_name: transfer::DEFAULT_USERNAME.into(),
+        },
+    )
+    .await?;
+    let (token, key, uri) = match net::recv(&mut ws).await? {
+        Frame::RegisterOk { device_token, enc_key, otpauth_uri, .. } => (device_token, enc_key, otpauth_uri),
+        Frame::AuthFail { reason } => bail!("{reason}"),
+        _ => bail!("unexpected register reply"),
+    };
+    Ok((Account { server, user, pin: fp, device, token, key }, uri))
+}
+
+pub(crate) fn save_account(path: &std::path::Path, account: &Account) -> Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let bytes = protect(toml::to_string(account)?.into_bytes(), true)?;
+    std::fs::File::create_new(path)?.write_all(&bytes)?;
+    Ok(())
+}
+
 const STATUS: u32 = WM_APP + 3;
 const REMOTE: u32 = WM_APP + 1;
 async fn session(
     a: &Account,
     hwnd: usize,
     local: &mut watch::Receiver<String>,
+    username: &watch::Receiver<String>,
     remote: &watch::Sender<(u32, String)>,
 ) -> Result<()> {
     let mut ws = timeout(Duration::from_secs(20), async {
@@ -114,7 +148,7 @@ async fn session(
             }
             changed = local.changed() => {
                 changed?;
-                transfer::encode(&a.key, a.device, &local.borrow_and_update())?
+                transfer::encode(&a.key, a.device, &username.borrow(), &local.borrow_and_update())?
             }
             frame = net::recv(&mut ws) => {
                 let frame = frame?;
@@ -238,8 +272,23 @@ pub(super) fn identity() -> Result<(String, String, [u8; 32], [u8; 16], Option<[
     let a: Account = toml::from_str(&String::from_utf8(protect(std::fs::read(path)?, false)?)?)?;
     Ok((a.server, a.user, a.pin, a.device, Some(a.token)))
 }
+fn validate_display_username(name: &str) -> Result<()> {
+    ensure!((1..=64).contains(&name.chars().count()), "用户名长度需在 1 至 64 个字符之间");
+    ensure!(!name.chars().any(char::is_control), "用户名不能包含控制字符");
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let args = match args.as_slice() {
+        [cmd, user] if cmd == "join" || cmd == "register" => vec![
+            cmd.clone(),
+            PRIMARY_SERVER.into(),
+            user.clone(),
+            PRIMARY_SERVER_SHA256.into(),
+        ],
+        _ => args,
+    };
     let dir = std::env::current_exe()?.parent().unwrap().join("sy-data");
     let path = dir.join("credentials.bin");
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -251,42 +300,8 @@ pub fn run() -> Result<()> {
             crate::circle::check_console()?;
             ensure!(!path.exists(), "Already paired");
             std::fs::create_dir_all(dir)?;
-            let user = sy_proto::validate_username(user).map_err(anyhow::Error::msg)?;
-            let mut fp = [0; 32];
-            hex::decode_to_slice(pin.replace(':', ""), &mut fp)?;
-            let device = sy_proto::random_bytes()?;
-            let (token, key, uri) = rt.block_on(async {
-                let (mut ws, _) = net::connect(server, fp).await?;
-                net::hello(&mut ws, device).await?;
-                net::send(
-                    &mut ws,
-                    &Frame::Register {
-                        username: user.clone(),
-                        device_name: "Windows".into(),
-                    },
-                )
-                .await?;
-                match net::recv(&mut ws).await? {
-                    Frame::RegisterOk {
-                        device_token,
-                        enc_key,
-                        otpauth_uri,
-                        ..
-                    } => Ok((device_token, enc_key, otpauth_uri)),
-                    Frame::AuthFail { reason } => bail!("{reason}"),
-                    _ => bail!("unexpected register reply"),
-                }
-            })?;
-            let account = Account {
-                server: server.clone(),
-                user,
-                pin: fp,
-                device,
-                token,
-                key,
-            };
-            let bytes = protect(toml::to_string(&account)?.into_bytes(), true)?;
-            std::fs::File::create_new(path)?.write_all(&bytes)?;
+            let (account, uri) = rt.block_on(register(server.clone(), user.clone(), pin.clone()))?;
+            save_account(&path, &account)?;
             return crate::circle::show_qr(&uri);
         }
         [cmd] if cmd == "--self-test" => {
@@ -295,7 +310,7 @@ pub fn run() -> Result<()> {
             ensure!(protect(blob, false)? == sample);
             let mut rx = transfer::Receiver::default();
             let mut ok = false;
-            for f in transfer::encode(&sample, [1; 16], "SyClip 中文🙂")? {
+            for f in transfer::encode(&sample, [1; 16], transfer::DEFAULT_USERNAME, "SyClip 中文🙂")? {
                 if let Event::Text(s) = rx.feed(&sample, f)? {
                     ok = s == "SyClip 中文🙂";
                 }
@@ -307,16 +322,21 @@ pub fn run() -> Result<()> {
         [cmd, server, user, pin] if cmd == "join" => {
             ensure!(!path.exists(), "Already paired");
             std::fs::create_dir_all(dir)?;
-            let account = rt.block_on(join(server.clone(), user.clone(), pin.clone()))?;
-            let bytes = protect(toml::to_string(&account)?.into_bytes(), true)?;
-            std::fs::File::create_new(path)?.write_all(&bytes)?;
+            let code = rpassword::prompt_password("TOTP: ")?;
+            let account = rt.block_on(join(server.clone(), user.clone(), pin.clone(), code))?;
+            save_account(&path, &account)?;
             println!("Paired. Run sy.exe --background to start.");
             return Ok(());
+        }
+        [] => {
+            if !path.exists() && !crate::gui::pair(&path)? {
+                return Ok(());
+            }
         }
         [cmd] if cmd == "--background" => (),
         _ => {
             println!(
-                "sy.exe register HOST:PORT USER SHA256\nsy.exe circle status|delete|cancel [HOST:PORT USER SHA256]\nsy.exe join HOST:PORT USER SHA256\nsy.exe --background"
+                "Main server: {PRIMARY_SERVER}\nsy.exe register CIRCLE_NAME\nsy.exe join CIRCLE_NAME\nCustom server: sy.exe register|join HOST:PORT CIRCLE_NAME SHA256\nsy.exe circle status|delete|cancel [HOST:PORT CIRCLE_NAME SHA256]\nsy.exe --background"
             );
             return Ok(());
         }
@@ -326,14 +346,22 @@ pub fn run() -> Result<()> {
     unsafe {
         use windows_sys::Win32::{System::Threading::*, UI::Shell::*};
         let mutex = CreateMutexA(null(), 0, c"Local\\SyClip.Windows".as_ptr().cast());
-        ensure!(
-            !mutex.is_null() && GetLastError() != ERROR_ALREADY_EXISTS,
-            "Already running or mutex unavailable"
-        );
+        ensure!(!mutex.is_null(), "Mutex unavailable");
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(mutex);
+            if args.is_empty() {
+                let running = FindWindowW(windows_sys::w!("STATIC"), windows_sys::w!("SyClip background"));
+                if !running.is_null() {
+                    PostMessageW(running, WM_APP + 4, 0, 0);
+                }
+                return Ok(());
+            }
+            bail!("Already running");
+        }
         let hwnd = CreateWindowExW(
             0,
             windows_sys::w!("STATIC"),
-            windows_sys::w!("SyClip"),
+            windows_sys::w!("SyClip background"),
             0,
             0,
             0,
@@ -348,6 +376,18 @@ pub fn run() -> Result<()> {
             !hwnd.is_null() && AddClipboardFormatListener(hwnd) != 0,
             "Clipboard listener failed"
         );
+        let username_path = dir.join("username.txt");
+        let saved_username = match std::fs::read_to_string(&username_path) {
+            Ok(name) => name,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => transfer::DEFAULT_USERNAME.into(),
+            Err(error) => return Err(error.into()),
+        };
+        validate_display_username(&saved_username)?;
+        let dashboard = crate::gui::Dashboard::new(&account.server, &account.user, &saved_username)?;
+        let (username, current_username) = watch::channel(saved_username);
+        if args.is_empty() {
+            dashboard.show();
+        }
         const TRAY: u32 = WM_APP + 2;
         let mut icon = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -376,7 +416,7 @@ pub fn run() -> Result<()> {
                     }
                     tokio::select! {
                         _ = paused.changed() => continue,
-                        _ = session(&account, handle, &mut rx, &remote) => {
+                        _ = session(&account, handle, &mut rx, &current_username, &remote) => {
                             PostMessageW(handle as HWND, STATUS, 0, 0);
                         }
                     }
@@ -388,12 +428,17 @@ pub fn run() -> Result<()> {
         let mut msg = MSG::default();
         let mut own = GetClipboardSequenceNumber();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            match msg.message {
-                STATUS => connected = msg.wParam == 1 && !*stop.borrow(),
+            let choice = match msg.message {
+                STATUS => {
+                    connected = msg.wParam == 1 && !*stop.borrow();
+                    dashboard.update(*stop.borrow(), connected);
+                    0
+                }
                 WM_CLOSE => break,
                 WM_CLIPBOARDUPDATE if !*stop.borrow() => {
                     // Let OLE producers finish flushing delayed formats before opening.
                     SetTimer(hwnd, 1, 60, None);
+                    0
                 }
                 WM_TIMER if msg.wParam == 1 => {
                     KillTimer(hwnd, 1);
@@ -410,6 +455,7 @@ pub fn run() -> Result<()> {
                             own = GetClipboardSequenceNumber();
                         }
                     }
+                    0
                 }
                 REMOTE if !*stop.borrow() && incoming.has_changed().unwrap_or(false) => {
                     let v = incoming.borrow_and_update();
@@ -418,6 +464,13 @@ pub fn run() -> Result<()> {
                             own = GetClipboardSequenceNumber()
                         }
                     }
+                    0
+                }
+                crate::gui::DASHBOARD_COMMAND if msg.hwnd == dashboard.window => msg.wParam as u32,
+                message if message == WM_APP + 4
+                    || (message == TRAY && msg.lParam as u32 == WM_LBUTTONUP) => {
+                    dashboard.show();
+                    0
                 }
                 TRAY if msg.lParam as u32 == WM_RBUTTONUP => {
                     let menu = CreatePopupMenu();
@@ -442,6 +495,11 @@ pub fn run() -> Result<()> {
                             windows_sys::w!("暂停同步")
                         },
                     );
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                    AppendMenuW(menu, MF_STRING, 3, windows_sys::w!("查询同步圈状态"));
+                    AppendMenuW(menu, MF_STRING, 4, windows_sys::w!("注销同步圈…"));
+                    AppendMenuW(menu, MF_STRING, 5, windows_sys::w!("撤销同步圈注销"));
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
                     AppendMenuW(menu, MF_STRING, 2, windows_sys::w!("退出 SyClip"));
                     SetForegroundWindow(hwnd);
                     let choice = TrackPopupMenu(
@@ -454,19 +512,41 @@ pub fn run() -> Result<()> {
                         null(),
                     );
                     DestroyMenu(menu);
-                    if choice == 2 {
-                        break;
-                    }
-                    if choice == 1 {
-                        connected = false;
-                        stop.send_replace(!was);
-                        incoming.borrow_and_update();
-                        own = GetClipboardSequenceNumber();
-                    }
+                    PostMessageW(hwnd, WM_NULL, 0, 0);
+                    choice as u32
                 }
                 _ => {
-                    DispatchMessageW(&msg);
+                    if IsDialogMessageW(dashboard.window, &msg) == 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    0
                 }
+            };
+            match choice {
+                1 => {
+                    connected = false;
+                    let paused = !*stop.borrow();
+                    stop.send_replace(paused);
+                    incoming.borrow_and_update();
+                    own = GetClipboardSequenceNumber();
+                    dashboard.update(paused, connected);
+                }
+                2 => break,
+                3..=5 => crate::gui::manage_circle(dashboard.window, choice as u8 - 3),
+                6 => {
+                    let name = dashboard.username();
+                    let result = (|| -> Result<()> {
+                        validate_display_username(&name)?;
+                        let pending = username_path.with_extension("tmp");
+                        std::fs::write(&pending, &name)?;
+                        std::fs::rename(pending, &username_path)?;
+                        username.send_replace(name);
+                        Ok(())
+                    })();
+                    dashboard.username_result(result);
+                }
+                _ => (),
             }
         }
         Shell_NotifyIconW(NIM_DELETE, &icon);

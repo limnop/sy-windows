@@ -86,7 +86,7 @@ pub async fn manage(args: &[String]) -> Result<()> {
         Some("status") => 0,
         Some("delete") => 1,
         Some("cancel") => 2,
-        _ => bail!("circle status|delete|cancel [HOST:PORT USER SHA256]"),
+        _ => bail!("circle status|delete|cancel [HOST:PORT CIRCLE_NAME SHA256]"),
     };
     let (server, user, pin, device, token) = match &args[1..] {
         [] => local()?,
@@ -101,14 +101,14 @@ pub async fn manage(args: &[String]) -> Result<()> {
                 None,
             )
         }
-        _ => bail!("circle status|delete|cancel [HOST:PORT USER SHA256]"),
+        _ => bail!("circle status|delete|cancel [HOST:PORT CIRCLE_NAME SHA256]"),
     };
     let mut confirmation = String::new();
     if action == 1 {
         println!(
             "即将注销 {server} 上的「{user}」。15 分钟后永久删除圈子及全部设备授权，本地历史保留。"
         );
-        confirmation = ask("第一次确认，请重新输入圈名：")?;
+        confirmation = ask("第一次确认，请重新输入圈子名：")?;
         ensure!(confirmation == user, "已中止");
         ensure!(
             ask("最终确认，输入 DELETE 发起注销：")? == "DELETE",
@@ -120,6 +120,16 @@ pub async fn manage(args: &[String]) -> Result<()> {
     } else {
         None
     };
+    println!("{}", request((server, user, pin, device, token), action, confirmation, code).await?);
+    Ok(())
+}
+
+pub(crate) async fn request(
+    (server, user, pin, device, token): Identity,
+    action: u8,
+    confirmation: String,
+    code: Option<String>,
+) -> Result<String> {
     let (mut ws, _) = net::connect(&server, pin).await?;
     let nonce = net::hello(&mut ws, device).await?;
     let proof = match token {
@@ -142,18 +152,17 @@ pub async fn manage(args: &[String]) -> Result<()> {
     )
     .await?;
     match net::recv(&mut ws).await? {
-        Frame::CircleStatus { remaining: 0 } => println!("「{user}」当前没有待执行的注销。"),
-        Frame::CircleStatus { remaining } => println!(
+        Frame::CircleStatus { remaining: 0 } => return Ok(format!("「{user}」当前没有待执行的注销。")),
+        Frame::CircleStatus { remaining } => return Ok(format!(
             "「{user}」将在 {} 分 {} 秒后注销。到期前可用 circle cancel 撤销。",
             remaining / 60,
             remaining % 60
-        ),
+        )),
         Frame::AuthFail { reason } => bail!("{reason}"),
         _ => bail!("请检查服务端是否已升级"),
     }
-    Ok(())
 }
-type Identity = (String, String, [u8; 32], [u8; 16], Option<[u8; 32]>);
+pub(crate) type Identity = (String, String, [u8; 32], [u8; 16], Option<[u8; 32]>);
 fn local() -> Result<Identity> {
     crate::desktop::identity()
 }

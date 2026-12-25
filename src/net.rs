@@ -245,7 +245,7 @@ async fn relay() -> Result<()> {
     let mut b = login(addr, fp, [2; 16], token).await?;
     for id in [1, 2] {
         let text = "剪贴板🙂\n".repeat(10000);
-        for frame in transfer::encode(&key, [id; 16], &text)? {
+        for frame in transfer::encode(&key, [id; 16], transfer::DEFAULT_USERNAME, &text)? {
             send(&mut a, &frame).await?
         }
         let mut rx = Receiver::default();

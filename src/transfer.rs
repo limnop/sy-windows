@@ -3,9 +3,10 @@ use sha2::{Digest, Sha256};
 use sy_proto::{CHUNK_SIZE, ClipMeta, Frame, Representation, StreamDecryptor, StreamEncryptor};
 
 pub const LIMIT: usize = 1024 * 1024;
+pub const DEFAULT_USERNAME: &str = "Windows";
 type Id = [u8; 16];
 
-pub fn encode(key: &[u8; 32], from: Id, text: &str) -> Result<Vec<Frame>> {
+pub fn encode(key: &[u8; 32], from: Id, username: &str, text: &str) -> Result<Vec<Frame>> {
     ensure!(!text.is_empty() && text.len() <= LIMIT && !text.contains('\0'));
     let id = sy_proto::random_bytes()?;
     let (mut enc, prefix) = StreamEncryptor::new(key, &id)?;
@@ -13,7 +14,7 @@ pub fn encode(key: &[u8; 32], from: Id, text: &str) -> Result<Vec<Frame>> {
         created_unix_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as u64,
-        source: "Windows".into(),
+        source: username.into(),
         digest: hex::encode(Sha256::digest(text.as_bytes())),
         primary_digest: String::new(),
         reps: vec![Representation {
@@ -114,7 +115,13 @@ mod tests {
         let text = "中文🙂\n".repeat(20000);
         let mut rx = Receiver::default();
         let mut got = None;
-        for f in encode(&[1; 32], [2; 16], &text)? {
+        let frames = encode(&[1; 32], [2; 16], "桌面电脑", &text)?;
+        let [Frame::ClipStart { id, prefix, .. }, Frame::ClipChunk { data, .. }, ..] = frames.as_slice() else {
+            panic!("missing clip metadata");
+        };
+        let mut decryptor = StreamDecryptor::new(&[1; 32], id, *prefix)?;
+        assert_eq!(ClipMeta::decode(&decryptor.open(data, false)?)?.source, "桌面电脑");
+        for f in frames {
             match rx.feed(&[1; 32], Frame::decode(&f.encode()?)?)? {
                 Event::Reply(Frame::ClipDecision { receive: true, .. }) | Event::None => (),
                 Event::Text(s) => got = Some(s),
@@ -126,7 +133,7 @@ mod tests {
     }
     #[test]
     fn corrupt() -> Result<()> {
-        let mut frames = encode(&[1; 32], [2; 16], "secret")?;
+        let mut frames = encode(&[1; 32], [2; 16], DEFAULT_USERNAME, "secret")?;
         if let Frame::ClipChunk { data, .. } = &mut frames[2] {
             data[0] ^= 1
         }
@@ -142,7 +149,7 @@ mod tests {
     #[test]
     fn invalid() {
         for s in ["", "a\0b", &"a".repeat(LIMIT + 1)] {
-            assert!(encode(&[1; 32], [2; 16], s).is_err())
+            assert!(encode(&[1; 32], [2; 16], DEFAULT_USERNAME, s).is_err())
         }
     }
 }
