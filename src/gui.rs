@@ -172,7 +172,7 @@ pub(crate) fn pair(path: &Path) -> Result<bool> {
     let hint = control(
         hwnd,
         w!("STATIC"),
-        "主服务器使用内置指纹。自定义服务器请填写可信指纹。",
+        "默认核心主服 syclip.limnop.com:7788（海外中继 sy.limnop.com:7788）均内置指纹。",
         0,
         0,
         [20, 180, 408, 36],
@@ -211,7 +211,10 @@ pub(crate) fn pair(path: &Path) -> Result<bool> {
                 }
                 let server = contents(server);
                 let mut pin = contents(pin);
-                if server.eq_ignore_ascii_case(desktop::PRIMARY_SERVER) && pin.is_empty() {
+                if (server.eq_ignore_ascii_case(desktop::PRIMARY_SERVER)
+                    || server.eq_ignore_ascii_case(desktop::OVERSEAS_SERVER))
+                    && pin.is_empty()
+                {
                     pin = desktop::PRIMARY_SERVER_SHA256.into();
                 }
                 let user = contents(user);
